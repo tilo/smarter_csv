@@ -4,7 +4,7 @@ module SmarterCSV
   module HeaderTransformations
     # transform the headers that were in the file:
     def header_transformations(header_array, options)
-      header_array.map!{|x| x.gsub(%r/#{options[:quote_char]}/, '')}
+      header_array.map!{|x| x.gsub(options[:quote_char], '')}
       header_array.map!{|x| x.strip} if options[:strip_whitespace]
 
       unless options[:keep_original_headers]

@@ -1057,6 +1057,7 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
   char quote_char_val = quoteP[0];               // First char of quote string
 
   // Default prefix for extra columns is "column_" (e.g., :column_7)
+  if (!NIL_P(header_prefix)) Check_Type(header_prefix, T_STRING);
   const char *prefix_str = NIL_P(header_prefix) ? "column_" : RSTRING_PTR(header_prefix);
 
   long headers_len = NIL_P(headers) ? 0 : RARRAY_LEN(headers);
@@ -1566,6 +1567,7 @@ __attribute__((cold)) static VALUE rb_new_parse_context(VALUE self, VALUE header
   if (NIL_P(header_prefix)) {
     ctx->prefix_str = "column_";
   } else {
+    Check_Type(header_prefix, T_STRING);
     long len = RSTRING_LEN(header_prefix);
     if (len > (long)(sizeof(ctx->prefix_buf) - 1)) len = (long)(sizeof(ctx->prefix_buf) - 1);
     memcpy(ctx->prefix_buf, RSTRING_PTR(header_prefix), (size_t)len);

@@ -4,6 +4,14 @@
 > [!TIP]
 > **Upgrading?** The [SmarterCSV Upgrade Wizard](https://tilo.github.io/smarter_csv/upgrade_wizard.html) walks you through what (if anything) you need to change for your specific version. Most steps do not require any changes.
 
+## 1.19.1 (2026-12-27)
+
+RSpec tests: **3,164 → 3,316** (+152 tests)
+
+### Improvements
+
+  - Improved robustness of option handling around invalid values which now raise a `ValidationError` with a clear message.
+
 ## 1.19.0 (2026-08-10)
 
 RSpec tests: **2,595 → 3,164** (+569 tests)
