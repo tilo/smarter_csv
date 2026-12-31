@@ -238,6 +238,17 @@ VALUE return_parser_result(VALUE elements, long data_size) {
   return result;
 }
 
+/* Same, but with a third element `true` when the row may continue on the next line:
+ *   - the line ends with a doubled quote inside a quoted field, which was closed there, or
+ *   - parsing stopped early (headers: { only: }), and a later quoted field is still open.
+ * The reader checks the following lines to decide this, see line_lookahead.rb. */
+static inline __attribute__((always_inline))
+VALUE return_line_result(VALUE elements, long data_size, bool may_continue) {
+  VALUE result = return_parser_result(elements, data_size);
+  if (__builtin_expect(may_continue, 0)) rb_ary_push(result, Qtrue);
+  return result;
+}
+
 /* Byte set stripped by Ruby's String#strip: space, \t, \n, \v, \f, \r, and \0.
  * trim_field must match it exactly so the C path strips the same characters as the
  * Ruby path's fields.each(&:strip!) — e.g. the stray trailing \r a mixed LF/CRLF
@@ -245,6 +256,15 @@ VALUE return_parser_result(VALUE elements, long data_size) {
 static inline __attribute__((always_inline))
 bool ruby_strip_byte(char c) {
   return c == ' ' || (c >= '\t' && c <= '\r') || c == '\0';
+}
+
+/* For a column that is not kept (headers: { only: } / { except: }): true when the field counts as blank
+ * for the blank-row test. Same test as the Ruby path, which uses String#strip on every field of the row. */
+static inline bool skipped_field_is_blank(const char *start, long len) {
+  for (long j = 0; j < len; j++) {
+    if (!ruby_strip_byte(start[j])) return false;
+  }
+  return true;
 }
 
 /* Helper: trim leading/trailing whitespace (Ruby String#strip semantics) from a field
@@ -351,6 +371,136 @@ char *chomp_row_sep(char *endP, long line_len, const char *row_sepP, long row_se
   return endP;
 }
 
+/* Returns the last quote between p and endP, or NULL. (memrchr is not available on macOS) */
+static inline const char *last_quote(const char *p, const char *endP, char quote) {
+  while (endP - p >= 64) {
+    const char *block = endP - 64;
+    unsigned char found = 0;
+    for (int i = 0; i < 64; i++) found |= (unsigned char)(block[i] == quote);
+    if (found) break;
+    endP = block;
+  }
+  while (endP > p) {
+    if (*--endP == quote) return endP;
+  }
+  return NULL;
+}
+
+/* Returns 1 if there is a column separator directly before the position, otherwise 0.
+ * Returns -1 if this separator overlaps with another one, e.g. ::: with col_sep '::' */
+static inline int col_sep_before(const char *p, const char *position, const char *col_sepP, long col_sep_len) {
+  const char *start = position - col_sep_len;
+  if (position - p < col_sep_len || memcmp(start, col_sepP, (size_t)col_sep_len) != 0) return 0;
+  for (long i = 1; i < col_sep_len && start - i >= p; i++) {
+    if (memcmp(start - i, col_sepP, (size_t)col_sep_len) == 0) return -1;
+  }
+  return 1;
+}
+
+/* Returns 1 when the line ends inside a quoted field, or with a doubled quote in it, otherwise 0.
+ * Returns -1 when this can't be decided because column separators overlap.
+ * p is the start of a field. Only for quote_boundary: :standard, without backslash escaping.
+ *
+ * Looks at the quotes from the end of the line, because the last ones usually decide.
+ * For a group of adjacent quotes:
+ *   closing: the group is followed by a separator or by the end of the line
+ *   opening: the group is at the start of a field
+ *
+ *   number  closing  opening   field is open after the group
+ *   odd     yes      no        no
+ *   any     no       yes       yes
+ *   odd     yes      yes       the opposite of before the group
+ *   all others                 same as before the group */
+static int ends_in_quoted_field(const char *p, const char *endP, const char *col_sepP, long col_sep_len, const char *row_sepP, long row_sep_len, char quote, bool strip_ws) {
+  bool opposite = false;
+  const char *last = endP;
+
+  while ((last = last_quote(p, last, quote)) != NULL) {
+    const char *first = last;
+    while (first > p && *(first - 1) == quote) first--;
+    bool odd = ((last - first) & 1) == 0;
+    bool closing = is_valid_close(last, endP, col_sepP, col_sep_len, row_sepP, row_sep_len);
+
+    if (odd || !closing) {
+      const char *before = first;
+      int opening;
+      for (;;) {
+        opening = before == p ? 1 : col_sep_before(p, before, col_sepP, col_sep_len);
+        if (opening != 0) break;
+        if (!strip_ws || (*(before - 1) != ' ' && *(before - 1) != '\t') || *(before - 1) == *col_sepP) break;
+        before--;
+      }
+      if (opening < 0) return -1;
+
+      if (closing && !opening) return opposite;
+      if (!closing && opening) return !opposite;
+      if (closing) opposite = !opposite;
+    }
+    last = first;
+  }
+  return opposite; /* no field is open at p */
+}
+
+/* Used when parsing stops after the last wanted column (headers: { only: }).
+ * p is the start of the next field. Returns true when the line ends inside a quoted field,
+ * by the same quoting rules as the parse loops below, or with a doubled quote in it. */
+static bool rest_may_continue(char *p, char *endP, char *col_sepP, long col_sep_len, char *row_sepP, long row_sep_len, char quote_char_val, bool allow_escaped_quotes, bool quote_boundary_standard, bool strip_ws) {
+  if (p < endP && allow_escaped_quotes && !memchr(p, '\\', endP - p)) allow_escaped_quotes = false; /* no backslash in the rest of the line */
+
+  if (!allow_escaped_quotes) {
+    if (!quote_boundary_standard) {
+      unsigned char quote_count = 0; /* may overflow: only odd or even matters */
+      for (const char *c = p; c < endP; c++) quote_count += (unsigned char)(*c == quote_char_val);
+      return quote_count % 2 != 0;
+    }
+    int open = ends_in_quoted_field(p, endP, col_sepP, col_sep_len, row_sepP, row_sep_len, quote_char_val, strip_ws);
+    if (open >= 0) return open;
+    /* not decided: look at each field */
+  } else if (!quote_boundary_standard) {
+    bool in_quotes = false;
+    for (; p < endP; p++) {
+      if (*p == '\\') p++; /* skip the escaped character */
+      else if (*p == quote_char_val) in_quotes = !in_quotes;
+    }
+    return in_quotes;
+  }
+
+  while (p < endP) {
+    if (strip_ws) {
+      while (p < endP && (*p == ' ' || *p == '\t') && *p != *col_sepP) p++;
+    }
+
+    if (p < endP && *p == quote_char_val) {
+      p++;
+      for (;;) {
+        if (p >= endP) return true;
+        p = allow_escaped_quotes ? (char *)scan_quote_or_backslash(p, endP, quote_char_val) : (char *)memchr(p, quote_char_val, endP - p);
+        if (p == NULL || p == endP) return true;
+        if (allow_escaped_quotes && *p == '\\') {
+          p += 2; /* skip the escaped character */
+        } else if (p + 1 < endP && *(p + 1) == quote_char_val) {
+          p += 2; /* doubled quote */
+        } else if (is_valid_close(p, endP, col_sepP, col_sep_len, row_sepP, row_sep_len)) {
+          p++;
+          break;
+        } else {
+          p++; /* quote inside a quoted field: literal */
+        }
+      }
+    }
+
+    /* go to the start of the next field */
+    for (;;) {
+      p = (p < endP) ? (char *)memchr(p, *col_sepP, endP - p) : NULL;
+      if (p == NULL || p + col_sep_len > endP) return false;
+      if (memcmp(p, col_sepP, (size_t)col_sep_len) == 0) break;
+      p++;
+    }
+    p += col_sep_len;
+  }
+  return false;
+}
+
 static VALUE rb_parse_csv_line(VALUE self, VALUE line, VALUE col_sep, VALUE quote_char, VALUE max_size, VALUE has_quotes_val, VALUE strip_ws_val, VALUE allow_escaped_quotes_val, VALUE quote_boundary_standard_val, VALUE row_sep_val) {
   if (RB_TYPE_P(line, T_NIL) == 1) {
     return return_parser_result(rb_ary_new(), 0);
@@ -432,6 +582,7 @@ static VALUE rb_parse_csv_line(VALUE self, VALUE line, VALUE col_sep, VALUE quot
   long i;
   long backslash_count = 0;
   bool in_quotes = false;
+  bool may_continue = false;
   bool col_sep_found = true;
   bool field_started = false;  // for quote_boundary_standard: true once field has non-boundary content
 
@@ -514,6 +665,8 @@ static VALUE rb_parse_csv_line(VALUE self, VALUE line, VALUE col_sep, VALUE quot
                   if (is_valid_close(p, endP, col_sepP, col_sep_len, row_sepP, row_sep_len)) {
                     in_quotes = false;
                     field_started = true;
+                  } else if (p + 2 == endP && *(p + 1) == quote_char_val) {
+                    may_continue = true; /* the next quote closes the field */
                   }
                   // else: quote inside quoted field → literal
                 }
@@ -570,7 +723,7 @@ static VALUE rb_parse_csv_line(VALUE self, VALUE line, VALUE col_sep, VALUE quot
     rb_ary_push(elements, field);
   }
 
-  return return_parser_result(elements, RARRAY_LEN(elements));
+  return return_line_result(elements, RARRAY_LEN(elements), may_continue);
 }
 
 // Efficiently combine two arrays into a hash (replaces headers.zip(values).to_h)
@@ -797,7 +950,7 @@ static inline void ensure_hash_allocated(field_transform_opts *opts) {
  * does NOT suppress conversion ("42" in quotes becomes 42), matching the Ruby
  * path, where hash_transformations sees the already-unquoted value.
  *
- * Returns: true if a non-blank value was inserted, false otherwise.
+ * Returns: true if the field had a non-blank value, false otherwise. A removed zero counts as a non-blank value.
  *          (Used to track all_blank for remove_empty_hashes.)
  */
 static inline __attribute__((always_inline)) bool insert_field_into_hash(
@@ -852,13 +1005,13 @@ static inline __attribute__((always_inline)) bool insert_field_into_hash(
            : trimmed_len;
     if (i < trimmed_len && trim_start[i] == '0') {
       while (i < trimmed_len && trim_start[i] == '0') i++;
-      if (i == trimmed_len) return false;  // all zeros, e.g. "0", "00", "+0", "-00"
+      if (i == trimmed_len) return true;  // all zeros, e.g. "0", "00", "+0", "-00": removed, but the row is not blank
       if (trim_start[i] == '.') {
         i++;
         long dot_pos = i;
         while (i < trimmed_len && trim_start[i] == '0') i++;
         // Valid if we consumed everything AND had at least one zero after dot
-        if (i == trimmed_len && i > dot_pos) return false;  // e.g. "0.0", "00.00", "+0.0", "-0.00"
+        if (i == trimmed_len && i > dot_pos) return true;  // e.g. "0.0", "00.00", "+0.0", "-0.00"
       }
     }
   }
@@ -866,8 +1019,8 @@ static inline __attribute__((always_inline)) bool insert_field_into_hash(
   // 4. Try numeric conversion before creating a Ruby string
   if (opts->numeric_mode > 0) {
     bool do_convert = (opts->numeric_mode == 1) ||
-                      (opts->numeric_mode == 2 && rb_ary_includes(opts->numeric_keys, key) == Qtrue) ||
-                      (opts->numeric_mode == 3 && rb_ary_includes(opts->numeric_keys, key) != Qtrue);
+                      (opts->numeric_mode == 2 && rb_hash_lookup2(opts->numeric_keys, key, Qfalse) == Qtrue) ||
+                      (opts->numeric_mode == 3 && rb_hash_lookup2(opts->numeric_keys, key, Qfalse) != Qtrue);
     if (do_convert) {
       VALUE numeric = try_numeric_conversion(trim_start, trimmed_len, opts->decimal_precision);
       if (numeric != Qundef) {
@@ -912,7 +1065,17 @@ static inline bool defer_value_transforms_to_ruby(VALUE options_hash) {
   return RTEST(rb_hash_aref(options_hash, ID2SYM(id_nil_values_matching)));
 }
 
-/* Helper: parse the convert_values_to_numeric option into a mode + key list.
+/* Converts a name or an Array of names to a Hash { name => true }.
+ * A Hash lookup takes the same time for any number of names. */
+static VALUE names_to_hash(VALUE names) {
+  VALUE ary = rb_Array(names); // wrap single value in array if needed
+  VALUE hash = rb_hash_new();
+  for (long i = 0; i < RARRAY_LEN(ary); i++) rb_hash_aset(hash, rb_ary_entry(ary, i), Qtrue);
+  RB_GC_GUARD(ary);
+  return hash;
+}
+
+/* Helper: parse the convert_values_to_numeric option into a mode + Hash of keys.
  * mode: 0=off, 1=all, 2=only listed keys, 3=except listed keys.
  * Writes through the out-params only when the option is set, so callers must
  * pre-initialize *out_mode = 0 and *out_keys = Qnil. Shared by rb_parse_line_to_hash
@@ -927,10 +1090,10 @@ void parse_numeric_option(VALUE options_hash, int *out_mode, VALUE *out_keys) {
       VALUE except_keys = rb_hash_aref(convert_opt, ID2SYM(id_except));
       if (RTEST(only_keys)) {
         *out_mode = 2;
-        *out_keys = rb_Array(only_keys);   // wrap single value in array if needed
+        *out_keys = names_to_hash(only_keys);
       } else if (RTEST(except_keys)) {
         *out_mode = 3;
-        *out_keys = rb_Array(except_keys); // wrap single value in array if needed
+        *out_keys = names_to_hash(except_keys);
       }
     } else {
       *out_mode = 1;  // convert all
@@ -1174,6 +1337,7 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
   /* else: _keep_cols is false — no filtering, keep_bitmap stays NULL. COMMON CASE. */
 
   bool did_early_exit = false; /* set to true when early exit fires */
+  bool may_continue = false;
 
   /* ----------------------------------------
    * SECTION 3: Initialize hash and tracking variables
@@ -1183,6 +1347,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
    * or filtered out (all values removed by transforms).
    */
   long hash_size = headers_len > 0 ? headers_len : 16;
+  long max_fields = line_len / (col_sep_len > 0 ? col_sep_len : 1) + 1; /* upper bound for the fields in this line */
+  if (hash_size > max_fields) hash_size = max_fields;
   long element_count = 0;                        // Number of fields parsed
   bool all_blank = true;                         // Track if all fields are blank
 
@@ -1252,6 +1418,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
         if (!keep_bitmap || (element_count < headers_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, trim_start, trimmed_len, element_count, false, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(trim_start, trimmed_len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
         if (early_exit_after >= 0 && element_count > early_exit_after) {
@@ -1268,6 +1436,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
         if (!keep_bitmap || (element_count < headers_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, trim_start, trimmed_len, element_count, false, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(trim_start, trimmed_len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
       }
@@ -1346,12 +1516,15 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
         if (!keep_bitmap || (element_count < headers_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, f.start, f.len, element_count, f.has_quotes, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(f.start, f.len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
 
         /* Early exit: all required columns already collected — stop scanning */
         if (early_exit_after >= 0 && element_count > early_exit_after) {
           did_early_exit = true;
+          may_continue = rest_may_continue(p + col_sep_len, endP, col_sepP, col_sep_len, row_sepP2, row_sep_len2, quote_char_val, allow_escaped_quotes, quote_boundary_standard, strip_ws);
           goto section5_done;
         }
 
@@ -1415,6 +1588,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
                     if (is_valid_close(p, endP, col_sepP, col_sep_len, row_sepP2, row_sep_len2)) {
                       in_quotes = false;
                       field_started = true;
+                    } else if (p + 2 == endP && *(p + 1) == quote_char_val) {
+                      may_continue = true; /* the next quote closes the field */
                     }
                     // else: quote inside quoted field → literal
                   }
@@ -1463,6 +1638,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
       if (!keep_bitmap || (element_count < headers_len ? keep_bitmap[element_count] : keep_extra_columns)) {
         if (insert_field_into_hash(&xform, f.start, f.len, element_count, f.has_quotes, quote_char_val, encoding))
           all_blank = false;
+      } else if (all_blank && !skipped_field_is_blank(f.start, f.len)) {
+        all_blank = false; /* a value in a column that is not kept: the row is not blank */
       }
       element_count++;
     }
@@ -1482,10 +1659,12 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
    */
   if (all_blank) {
     if (remove_empty) {
-      return return_parser_result(Qnil, element_count);
+      return return_line_result(Qnil, element_count, may_continue);
     }
 
     ensure_hash_allocated(&xform);
+  } else if (!remove_empty) {
+    ensure_hash_allocated(&xform); /* no hash yet when all values were removed as zeros */
   }
 
   /* ----------------------------------------
@@ -1510,7 +1689,7 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
    * Return [hash, element_count] so caller can detect extra columns
    * (when element_count > headers_len) and extend headers if needed.
    */
-  return return_parser_result(xform.hash, element_count);
+  return return_line_result(xform.hash, element_count, may_continue);
 }
 
 /* ================================================================================
@@ -1589,7 +1768,10 @@ __attribute__((cold)) static VALUE rb_new_parse_context(VALUE self, VALUE header
   if (defer_value_transforms_to_ruby(options_hash)) {
     ctx->remove_zero_values = false; /* Ruby applies nil_values_matching first, then these */
   } else {
-    parse_numeric_option(options_hash, &ctx->numeric_mode, &ctx->numeric_keys);
+    VALUE numeric_keys = Qnil;
+    parse_numeric_option(options_hash, &ctx->numeric_mode, &numeric_keys);
+    /* Only the context refers to this Hash: RB_OBJ_WRITE tells the garbage collector about it. */
+    RB_OBJ_WRITE(ctx_obj, &ctx->numeric_keys, numeric_keys);
   }
   ctx->decimal_precision = parse_decimal_precision(options_hash);
 
@@ -1747,11 +1929,14 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
   bool has_quotes = (memchr(startP, quote_char_val, line_len) != NULL);
 
   bool did_early_exit = false;
+  bool may_continue = false;
 
   /* ----------------------------------------
    * SECTION 3: Initialize hash and tracking variables
    * ---------------------------------------- */
   long hash_size     = headers_len > 0 ? headers_len : 16;
+  long max_fields = line_len / (col_sep_len > 0 ? col_sep_len : 1) + 1; /* upper bound for the fields in this line */
+  if (hash_size > max_fields) hash_size = max_fields;
   long element_count = 0;
   bool all_blank     = true;
 
@@ -1813,6 +1998,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
         if (!keep_bitmap || (element_count < keep_bitmap_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, trim_start, trimmed_len, element_count, false, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(trim_start, trimmed_len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
         if (early_exit_after >= 0 && element_count > early_exit_after) {
@@ -1829,6 +2016,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
         if (!keep_bitmap || (element_count < keep_bitmap_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, trim_start, trimmed_len, element_count, false, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(trim_start, trimmed_len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
       }
@@ -1878,11 +2067,14 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
         if (!keep_bitmap || (element_count < keep_bitmap_len ? keep_bitmap[element_count] : keep_extra_columns)) {
           if (insert_field_into_hash(&xform, f.start, f.len, element_count, f.has_quotes, quote_char_val, encoding))
             all_blank = false;
+        } else if (all_blank && !skipped_field_is_blank(f.start, f.len)) {
+          all_blank = false; /* a value in a column that is not kept: the row is not blank */
         }
         element_count++;
 
         if (early_exit_after >= 0 && element_count > early_exit_after) {
           did_early_exit = true;
+          may_continue = rest_may_continue(p + col_sep_len, endP, col_sepP, col_sep_len, row_sepP2, row_sep_len2, quote_char_val, allow_escaped_quotes, quote_boundary_standard, strip_ws);
           goto section5_done_ctx;
         }
 
@@ -1937,6 +2129,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
                     if (is_valid_close(p, endP, col_sepP, col_sep_len, row_sepP2, row_sep_len2)) {
                       in_quotes     = false;
                       field_started = true;
+                    } else if (p + 2 == endP && *(p + 1) == quote_char_val) {
+                      may_continue = true; /* the next quote closes the field */
                     }
                     /* else: quote inside quoted field → literal */
                   }
@@ -1982,6 +2176,8 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
       if (!keep_bitmap || (element_count < keep_bitmap_len ? keep_bitmap[element_count] : keep_extra_columns)) {
         if (insert_field_into_hash(&xform, f.start, f.len, element_count, f.has_quotes, quote_char_val, encoding))
           all_blank = false;
+      } else if (all_blank && !skipped_field_is_blank(f.start, f.len)) {
+        all_blank = false; /* a value in a column that is not kept: the row is not blank */
       }
       element_count++;
     }
@@ -1992,10 +2188,12 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
    * ---------------------------------------- */
   if (all_blank) {
     if (remove_empty) {
-      return return_parser_result(Qnil, element_count);
+      return return_line_result(Qnil, element_count, may_continue);
     }
 
     ensure_hash_allocated(&xform);
+  } else if (!remove_empty) {
+    ensure_hash_allocated(&xform); /* no hash yet when all values were removed as zeros */
   }
 
   /* ----------------------------------------
@@ -2013,7 +2211,7 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash_ctx(VALUE self, VALUE li
   /* ----------------------------------------
    * SECTION 8: Return result
    * ---------------------------------------- */
-  return return_parser_result(xform.hash, element_count);
+  return return_line_result(xform.hash, element_count, may_continue);
 }
 
 // Count quote characters in a line, optionally respecting backslash escapes.

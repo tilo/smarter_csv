@@ -140,7 +140,8 @@ parsing, giving correct results on all platforms.
 ### `headers: { only: }` vs `headers: { except: }` — performance asymmetry
 
 **`headers: { only: }` enables early exit.** Once every requested column has been parsed,
-the parser stops scanning the current row entirely — the remaining fields are never visited.
+the parser stops extracting fields from the current row — the remaining fields are only checked
+for quoted fields that continue on the next line.
 For a 500-column file where you only need 5 columns near the start, this can be
 **10–14× faster** than parsing all columns.
 

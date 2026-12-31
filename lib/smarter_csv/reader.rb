@@ -191,7 +191,8 @@ module SmarterCSV
         skip_lines(fh, options) if options[:skip_lines] # skip comments
 
         # NOTE: we are no longer using header_size
-        @headers, _header_size = process_headers(fh, options)
+        lines = SmarterCSV::LineLookahead.new(fh, options)
+        @headers, _header_size = process_headers(lines, options)
         @headerA = @headers # @headerA is deprecated, use @headers
 
         $stderr.puts "Effective headers:\n#{pp(@headers)}\n" if @verbose == :debug
@@ -227,6 +228,7 @@ module SmarterCSV
         # @quote_escaping_backslash / @quote_escaping_double may already exist if
         # parse_with_auto_fallback ran during header parsing (lazily created there).
         # Ensure they exist and carry the now-final _keep_cols (and bitmap keys only when active).
+        @stops_early = options.fetch(:_early_exit_after, -1) >= 0 # headers: { only: }
         @quote_escaping_backslash ||= options.merge(quote_escaping: :backslash)
         @quote_escaping_double    ||= options.merge(quote_escaping: :double_quotes)
         @quote_escaping_backslash[:_keep_cols] = options[:_keep_cols]
@@ -308,7 +310,7 @@ module SmarterCSV
         end
 
         # now on to processing all the rest of the lines in the CSV file:
-        while (line = next_line_with_counts(fh, options))
+        while (line = next_line_with_counts(lines, options))
 
           # replace invalid byte sequence in UTF-8 with question mark to avoid errors
           line = enforce_utf8_encoding(line, options) if @enforce_utf8
@@ -327,24 +329,27 @@ module SmarterCSV
             # Replaces: process_line_to_hash → parse_line_to_hash → parse_line_to_hash_auto
             # All routing decisions are pre-baked into ivars set up after header processing.
             if @use_acceleration
-              hash, data_size = parse_line_to_hash_ctx_c(line, @parse_ctx)
+              hash, data_size, may_continue = parse_line_to_hash_ctx_c(line, @parse_ctx)
               # :auto only: if unclosed quote AND backslash present, RFC may close it differently
               if @quote_escaping_auto && data_size == -1 && line.include?('\\')
-                hash, data_size = parse_line_to_hash_ctx_c(line, @parse_ctx_double)
+                hash, data_size, may_continue = parse_line_to_hash_ctx_c(line, @parse_ctx_double)
               end
             else
               has_quotes = line.include?(@quote_char)
-              hash, data_size = parse_line_to_hash_ruby(line, @headers, @hot_path_options, has_quotes)
+              hash, data_size, may_continue = parse_line_to_hash_ruby(line, @headers, @hot_path_options, has_quotes)
               if @quote_escaping_auto && data_size == -1 && line.include?('\\')
-                hash, data_size = parse_line_to_hash_ruby(line, @headers, @quote_escaping_double, has_quotes)
+                hash, data_size, may_continue = parse_line_to_hash_ruby(line, @headers, @quote_escaping_double, has_quotes)
               end
             end
+
+            # The line may end inside a quoted field: the following lines decide if the row continues.
+            data_size = -1 if may_continue && row_continues?(line, lines)
 
             # --- MULTILINE STITCH ---
             # data_size == -1 means the parser saw an unclosed quoted field at end-of-line.
             # Fetch the next physical line, append, and re-parse until the field closes.
             while data_size == -1
-              next_line = fh.gets(options[:row_sep])
+              next_line = lines.gets(options[:row_sep])
               raise MalformedCSV, "Unclosed quoted field detected in multiline data" if next_line.nil?
 
               next_line = enforce_utf8_encoding(next_line, options) if @enforce_utf8
@@ -366,9 +371,9 @@ module SmarterCSV
 
               if @use_acceleration
                 # :nocov:
-                hash, data_size = parse_line_to_hash_ctx_c(line, @parse_ctx)
+                hash, data_size, may_continue = parse_line_to_hash_ctx_c(line, @parse_ctx)
                 if @quote_escaping_auto && data_size == -1 && line.include?('\\')
-                  hash, data_size = parse_line_to_hash_ctx_c(line, @parse_ctx_double)
+                  hash, data_size, may_continue = parse_line_to_hash_ctx_c(line, @parse_ctx_double)
                 end
                 # :nocov:
               else
@@ -376,14 +381,16 @@ module SmarterCSV
                 # Ruby re-parse on the growing stitched line. detect_multiline_strict now uses
                 # byteindex skip-ahead (Opt #17) and is faster than parse_line_to_hash_ruby on
                 # the same content. Saves N-2 wasted full parses per multiline row.
-                next if detect_multiline(line, options)
+                # With headers: { only: }, open quotes after the last wanted column are handled below.
+                next if !@stops_early && detect_multiline(line, options)
 
                 has_quotes = true # we know the line has quotes — we've been stitching a quoted field
-                hash, data_size = parse_line_to_hash_ruby(line, @headers, @hot_path_options, has_quotes)
+                hash, data_size, may_continue = parse_line_to_hash_ruby(line, @headers, @hot_path_options, has_quotes)
                 if @quote_escaping_auto && data_size == -1 && line.include?('\\')
-                  hash, data_size = parse_line_to_hash_ruby(line, @headers, @quote_escaping_double, has_quotes)
+                  hash, data_size, may_continue = parse_line_to_hash_ruby(line, @headers, @quote_escaping_double, has_quotes)
                 end
               end
+              data_size = -1 if may_continue && row_continues?(line, lines)
             end
 
             # --- EXTRA COLUMNS ---
@@ -457,7 +464,7 @@ module SmarterCSV
           if use_chunks
             chunk << hash # append temp result to chunk
 
-            if chunk.size >= chunk_size || fh.eof? # if chunk if full, or EOF reached
+            if chunk.size >= chunk_size || lines.eof? # if chunk if full, or EOF reached
               on_chunk&.call({ chunk_number: @chunk_count + 1, rows_in_chunk: chunk.size, total_rows_so_far: @csv_line_count })
               # do something with the chunk
               if block_given?
@@ -877,6 +884,22 @@ module SmarterCSV
     end
 
     private
+
+    # Called when the parser reports that the row may continue on the next line, see LineLookahead.
+    def row_continues?(line, lines)
+      # :auto only: backslash escaping may see an open quoted field after the last wanted column
+      # which is closed without backslash escaping, e.g. "C:\"
+      if @stops_early && @quote_escaping_auto && line.include?('\\')
+        _hash, data_size, may_continue = if @use_acceleration
+                                           parse_line_to_hash_ctx_c(line, @parse_ctx_double)
+                                         else
+                                           parse_line_to_hash_ruby(line, @headers, @quote_escaping_double, true)
+                                         end
+        return false unless may_continue || data_size == -1
+      end
+
+      lines.field_continues?(line)
+    end
 
     # Parses a CSV line into a hash, applying transformations and filtering.
     # Returns the finished hash, or nil if the row should be skipped.

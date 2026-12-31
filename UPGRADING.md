@@ -12,36 +12,57 @@
 
 Prefer an interactive walk-through? The [Upgrade Wizard](https://tilo.github.io/smarter_csv/upgrade_wizard.html) asks one question at a time and only shows the migration steps that apply to your code.
 
-**Latest release:** `1.18.1` (in the `1.18.x` series).
+**Latest release:** `1.19.1` (in the `1.19.x` series).
 
 ---
 
-## 1.18.x — latest series
+## 1.19.x — latest series
 
 **Versions in this series:**  
-[1.18.0, 1.18.1]
+[1.19.0, 1.19.1]
 
-> ⚠️ **In-series notes** worth checking:
-> - **1.18.0:** This version is particularly interesting if you have geolocation, scientific, or high-precision data.
-
-**Latest release:** `1.18.1`
+**Latest release:** `1.19.1`
 
 Update your Gemfile to:
 
 ```ruby
-gem 'smarter_csv', '~> 1.18.0'
+gem 'smarter_csv', '~> 1.19.0'
 ```
 
 Then run `bundle update smarter_csv`.
 
+## Series 1.18 → 1.19
+
+**Coming from any 1.18 version:**  
+[1.18.0, 1.18.1]
+
+> ⚠️ **In-series notes** worth checking if you're upgrading through one of these:
+> - **1.18.0:** This version is particularly interesting if you have geolocation, scientific, or high-precision data.
+
+**Upgrading to 1.19.x** (latest: `1.19.1`):
+
+- **If** you relied on 1.18.x auto-converting scientific notation (`"1e3"`, `"1.5e3"`) to numbers:  
+  → convert those columns explicitly with `value_converters: { column: ->(v) { v.to_f } }` — 1.19.0 keeps all exponent forms as Strings again (as every version before 1.18.0 did), because in real-world data they are usually identifiers, and IDs like `"0047583311587E590003"` were corrupted to `Infinity` (<a href="https://github.com/tilo/smarter_csv/issues/345">#345</a>).
+
+- **If** you set `field_size_limit:` to a value below 4096:  
+  → raise it to at least `4096` — the option is overrun protection (a hard upper bound against runaway fields), not per-field validation, and 1.19.0 rejects smaller values with a `ValidationError`.
+
+- **If** you pass `convert_values_to_numeric:` as a Hash with anything other than exactly one of `only:`/`except:` and field name(s):  
+  → fix the option — an empty hash, unknown keys, both keys together, empty lists, or `nil`/boolean values now raise a `ValidationError` (the two parser paths previously disagreed silently on these shapes).
+
+- **If** you mutate empty-string values in the results (only possible with `remove_empty_values: false`):  
+  → `dup` them first — all empty field values are now one shared, frozen empty string (an allocation optimization), so in-place mutation raises `FrozenError`.
+
+---
+
 ## Series 1.17 → 1.18
 
-**Coming from any 1.17 version:**
+**Coming from any 1.17 version:**  
 [1.17.0, 1.17.1, 1.17.2, 1.17.3, 1.17.4]
 
 **Upgrading to 1.18.x** (latest: `1.18.1`):
 
-- **If** you build and run the gem on the same machine (or a fleet of identical CPUs) and want the previous native-optimized build for maximum speed:
+- **If** you build and run the gem on the same machine (or a fleet of identical CPUs) and want the previous native-optimized build for maximum speed:  
   → set `SMARTER_CSV_PERFORMANCE=max` (or `tuned`) at install time — 1.18.1 builds <strong>portable</strong> by default (no host-specific CPU instructions) to fix an `Illegal instruction` crash when a binary built on one CPU is run on another (<a href="https://github.com/tilo/smarter_csv/issues/343">#343</a>). The default is safe everywhere; the env var opts back into host optimization.
 
 ---

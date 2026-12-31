@@ -16,7 +16,8 @@ module SmarterCSV
         header_line = preprocess_header_line(header_line, options) unless header_line.nil?
         raise SmarterCSV::EmptyFileError, "Empty CSV file" if blank?(header_line)
 
-        file_header_array, file_header_size = parse(header_line, options)
+        file_header_array, file_header_size, may_continue = parse(header_line, options)
+        file_header_size = -1 if may_continue && filehandle.field_continues?(header_line)
 
         # A quoted header containing an embedded newline is stitched across physical lines,
         # the same way data rows are (the parser signals an unclosed quoted field with
@@ -28,7 +29,8 @@ module SmarterCSV
           @file_line_count += 1
           @raw_header += next_line
           header_line = preprocess_header_line(@raw_header, options)
-          file_header_array, file_header_size = parse(header_line, options)
+          file_header_array, file_header_size, may_continue = parse(header_line, options)
+          file_header_size = -1 if may_continue && filehandle.field_continues?(header_line)
         end
 
         file_header_array = header_transformations(file_header_array, options)
