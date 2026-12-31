@@ -15,12 +15,6 @@
 
 #include "vendor/eisel_lemire.h" /* Eisel-Lemire decimal->double, correctly rounded (fast_float) */
 
-#ifndef bool
-  #define bool int
-  #define false ((bool)0)
-  #define true  ((bool)1)
-#endif
-
 /*
  * rb_hash_new_capa() was added in Ruby 3.2. For older Ruby versions,
  * we fall back to rb_hash_new() which doesn't pre-allocate capacity.
@@ -1286,7 +1280,9 @@ __attribute__((hot)) static VALUE rb_parse_line_to_hash(VALUE self, VALUE line, 
         /* Precomputed binary bitmap from reader.rb — one memcpy replaces N rb_ary_entry calls.
          * Copy before any Ruby API calls that could trigger GC compaction. */
         keep_bitmap = (bool *)alloca((size_t)headers_len * sizeof(bool));
-        memcpy(keep_bitmap, RSTRING_PTR(prebuilt_bitmap), (size_t)headers_len * sizeof(bool));
+        /* One byte per column in the String. Copied one by one, so the size of bool does not matter. */
+        const char *bitmap_bytes = RSTRING_PTR(prebuilt_bitmap);
+        for (long bi = 0; bi < headers_len; bi++) keep_bitmap[bi] = bitmap_bytes[bi] != 0;
         VALUE kec = rb_hash_aref(options_hash, ID2SYM(id_keep_extra_cols));
         keep_extra_columns = NIL_P(kec) ? true : RTEST(kec);
         VALUE exa = rb_hash_aref(options_hash, ID2SYM(id_early_exit_after_sym));
@@ -1799,7 +1795,9 @@ __attribute__((cold)) static VALUE rb_new_parse_context(VALUE self, VALUE header
           && headers_len > 0 && RSTRING_LEN(prebuilt_bitmap) >= headers_len) {
         ctx->keep_bitmap = (bool *)xmalloc((size_t)headers_len * sizeof(bool));
         ctx->keep_bitmap_len = headers_len;
-        memcpy(ctx->keep_bitmap, RSTRING_PTR(prebuilt_bitmap), (size_t)headers_len * sizeof(bool));
+        /* One byte per column in the String. Copied one by one, so the size of bool does not matter. */
+        const char *bitmap_bytes = RSTRING_PTR(prebuilt_bitmap);
+        for (long bi = 0; bi < headers_len; bi++) ctx->keep_bitmap[bi] = bitmap_bytes[bi] != 0;
         VALUE kec = rb_hash_aref(options_hash, ID2SYM(id_keep_extra_cols));
         ctx->keep_extra_columns = NIL_P(kec) ? true : RTEST(kec);
         VALUE exa = rb_hash_aref(options_hash, ID2SYM(id_early_exit_after_sym));
