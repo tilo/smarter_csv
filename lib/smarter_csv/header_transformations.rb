@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
+require 'set'
+
 module SmarterCSV
   module HeaderTransformations
     # transform the headers that were in the file:
     def header_transformations(header_array, options)
-      header_array.map!{|x| x.gsub(%r/#{options[:quote_char]}/, '')}
+      header_array.map!{|x| x.gsub(options[:quote_char], '')}
       header_array.map!{|x| x.strip} if options[:strip_whitespace]
 
       unless options[:keep_original_headers]
@@ -29,7 +31,7 @@ module SmarterCSV
       counts = Hash.new(0)
       prefix = options[:missing_header_prefix] || 'column_'
       # Pre-collect non-blank header names so auto-generated names can avoid collisions.
-      used = headers.reject { |h| blank?(h) }
+      used = headers.reject { |h| blank?(h) }.to_set
       headers.each_with_index.map do |header, idx|
         if blank?(header)
           # Use absolute 1-based column position, consistent with how extra data columns

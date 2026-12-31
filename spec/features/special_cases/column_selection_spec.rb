@@ -339,6 +339,60 @@ fixture_path = 'spec/fixtures'
       end
     end
 
+    # A quoted field in an unwanted trailing column can contain line breaks. The lines after
+    # the first one belong to the same row and must not be returned as rows of their own.
+    context "headers: { only: } with line breaks in an unwanted trailing column" do
+      def process(csv, only, options)
+        SmarterCSV.process(StringIO.new(csv), options.merge(col_sep: ',', row_sep: "\n", headers: { only: only }))
+      end
+
+      it 'returns one row when the unwanted column contains a line break' do
+        csv = "a,b\n1,\"x\ny\"\n2,z\n"
+        expect(process(csv, [:a], base_options)).to eq [{ a: 1 }, { a: 2 }]
+      end
+
+      it 'returns one row when another unwanted column comes before the line break' do
+        csv = "a,b,c\n1,2,\"x\ny\"\n3,4,z\n"
+        expect(process(csv, [:a], base_options)).to eq [{ a: 1 }, { a: 3 }]
+      end
+
+      it 'returns one row when the text after the line break looks like a row' do
+        csv = "a,b,c\n1,\"x\n7,8,9\",3\n2,y,z\n"
+        expect(process(csv, [:a], base_options)).to eq [{ a: 1 }, { a: 2 }]
+      end
+
+      it 'returns one row when the unwanted column contains several line breaks' do
+        csv = "a,b,c\n1,2,\"x\n\ny\nz\"\n4,5,6\n"
+        expect(process(csv, %i[a b], base_options)).to eq [{ a: 1, b: 2 }, { a: 4, b: 5 }]
+      end
+
+      it 'returns one row when a wanted and an unwanted column contain line breaks' do
+        csv = "a,b\n\"x\ny\",\"p\nq\"\n2,z\n"
+        expect(process(csv, [:a], base_options)).to eq [{ a: "x\ny" }, { a: 2 }]
+      end
+
+      it 'returns the same values as without column selection' do
+        csv = "id,name,note\n1,Ann,\"first\nsecond, third\"\n2,Bob,\"one\n\"\"two\"\" and\nthree\"\n3,Cid,none\n"
+        all = SmarterCSV.process(StringIO.new(csv), base_options)
+        expect(process(csv, %i[id name], base_options)).to eq(all.map { |row| row.slice(:id, :name) })
+      end
+
+      it 'keeps line breaks in a wanted column when the unwanted column has none' do
+        csv = "a,b\n\"x\ny\",\"z\"\n2,3\n"
+        expect(process(csv, [:a], base_options)).to eq [{ a: "x\ny" }, { a: 2 }]
+      end
+    end
+
+    # Same rule as 'ignores an unclosed quote in an unwanted trailing column' above, for a row
+    # in which the wanted column contains a line break.
+    context "headers: { only: } with an unclosed quote after a wanted column with a line break" do
+      it 'ignores the unclosed quote in the unwanted trailing column' do
+        csv = "a,b\n\"x\ny\",1,\"unclosed\n"
+        rows = SmarterCSV.process(StringIO.new(csv), base_options.merge(col_sep: ',', row_sep: "\n", headers: { only: [:a] }))
+        expect(rows).to eq [{ a: "x\ny" }]
+      end
+    end
+
     # Column selection must work together with strings_as_keys: the selector values are
     # normalized to the row-key type (Strings in that mode), otherwise nothing matches
     # and every row comes back empty — silent total data loss.

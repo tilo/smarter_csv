@@ -234,7 +234,10 @@ module SmarterCSV
         end
         if keys.include?(:quote_char) && options[:quote_char].is_a?(String) && options[:quote_char].bytesize > 1
           errors << "invalid quote_char: must be a single byte (got #{options[:quote_char].inspect})"
+        elsif keys.include?(:quote_char) && options[:quote_char].is_a?(String) && !options[:quote_char].ascii_only?
+          errors << "invalid quote_char: must be an ASCII character (got #{options[:quote_char].inspect})"
         end
+        errors << "invalid quote_char: must not be a backslash" if options[:quote_char] == '\\'
         unless %i[double_quotes backslash auto].include?(options[:quote_escaping])
           errors << "invalid quote_escaping: must be :double_quotes, :backslash, or :auto"
         end
@@ -314,6 +317,12 @@ module SmarterCSV
         unless %i[auto raise].include?(options[:missing_headers])
           errors << "invalid missing_headers: must be :auto or :raise"
         end
+        mhp = options[:missing_header_prefix]
+        if !mhp.is_a?(String)
+          errors << "invalid missing_header_prefix: must be a String or a Symbol (got #{mhp.inspect})"
+        elsif blank?(mhp)
+          errors << "invalid missing_header_prefix: must not be blank (got #{mhp.inspect})"
+        end
         if options[:only_headers] && options[:except_headers]
           errors << "cannot use both 'headers: { only: }' and 'headers: { except: }' at the same time"
         end
@@ -328,6 +337,10 @@ module SmarterCSV
           v = options[key]
           options[key] = v.to_sym if v.is_a?(String)
         end
+
+        # The other direction: this value is used as a String.
+        prefix = options[:missing_header_prefix]
+        options[:missing_header_prefix] = prefix.to_s if prefix.is_a?(Symbol)
       end
 
       def option_valid?(str)

@@ -4,6 +4,20 @@
 > [!TIP]
 > **Upgrading?** The [SmarterCSV Upgrade Wizard](https://tilo.github.io/smarter_csv/upgrade_wizard.html) walks you through what (if anything) you need to change for your specific version. Most steps do not require any changes.
 
+## 1.19.1 (2026-12-31)
+
+RSpec tests: **3,164 → 3,719** (+555 tests)
+
+### Improvements
+
+  - Improved robustness of option handling around invalid values which now raise a `ValidationError` with a clear message (thanks to [张延坤 (Yankun Zhang)](https://github.com/Zykis1024))
+  - Improved performance of some corner cases
+
+### Bug Fixes
+
+  - Fixed extra rows for some quoted fields that contain line breaks.
+  - Fixed missing rows with `remove_empty_values: false` when the only remaining values of a row are empty.
+
 ## 1.19.0 (2026-08-10)
 
 RSpec tests: **2,595 → 3,164** (+569 tests)

@@ -181,10 +181,10 @@ module SmarterCSV
         %i[col_sep quote_char row_sep].each do |opt|
           binary_options[opt] = options[opt].dup.force_encoding(Encoding::BINARY) if options[opt].is_a?(String)
         end
-        hash, data_size = parse_line_to_hash_ruby(line.dup.force_encoding(Encoding::BINARY), headers, binary_options, has_quotes)
+        hash, data_size, may_continue = parse_line_to_hash_ruby(line.dup.force_encoding(Encoding::BINARY), headers, binary_options, has_quotes)
         # skip empty strings: relabeling "" is a no-op, and the shared EMPTY_STRING is frozen
         hash&.transform_values! { |v| v.is_a?(String) && !v.empty? ? v.force_encoding(original_encoding) : v }
-        return [hash, data_size]
+        return may_continue ? [hash, data_size, true] : [hash, data_size]
       end
 
       # Chomp trailing row separator
@@ -254,7 +254,7 @@ module SmarterCSV
       # Quoted/complex path: parse into elements array, then build hash.
       # max_fields makes parse_csv_line_ruby stop scanning after the last wanted column
       # (same short-cut as the C path's early exit).
-      elements, data_size = parse_csv_line_ruby(line, options, max_fields, has_quotes)
+      elements, data_size, may_continue = parse_csv_line_ruby(line, options, max_fields, has_quotes)
       return [nil, -1] if data_size == -1 # unclosed quote at EOL → caller stitches next line
 
       # Optimization #6: elements are always String or nil from parse_csv_line_ruby,
@@ -266,7 +266,7 @@ module SmarterCSV
                     else
                       elements.empty? || elements.all? { |v| v.nil? || v.strip.empty? }
                     end
-        return [nil, data_size] if all_blank
+        return may_continue ? [nil, data_size, true] : [nil, data_size] if all_blank
       end
 
       # Build the hash — integer-index while loop avoids enumerator overhead vs each_with_index
@@ -290,7 +290,7 @@ module SmarterCSV
         end
       end
 
-      [hash, data_size]
+      may_continue ? [hash, data_size, true] : [hash, data_size]
     end
 
     # ------------------------------------------------------------------
@@ -448,6 +448,10 @@ module SmarterCSV
             end
             elements << field
             i += 1
+            if header_size && elements.size >= header_size
+              may_continue = rest_may_continue?(line.byteslice(i, bytesize - i), options)
+              break
+            end
             start = i
             backslash_count = 0
             field_started = false # reset for next field
@@ -474,6 +478,8 @@ module SmarterCSV
                         # precedence for ..."",... (more content follows), but we keep the
                         # historical leniency for terminal ..."".
                         i = next_i
+                      elsif next_i + 1 == bytesize && line.getbyte(next_i) == quote_byte
+                        may_continue = true # the next quote closes the field
                       # closing quote: only valid if followed by col_sep, row_sep, or end of line
                       elsif next_i >= bytesize ||
                             line.getbyte(next_i) == col_sep_byte ||
@@ -570,6 +576,10 @@ module SmarterCSV
             end
             elements << field
             i += col_sep_size
+            if header_size && elements.size >= header_size
+              may_continue = rest_may_continue?(line[i..-1], options)
+              break
+            end
             start = i
             backslash_count = 0
             field_started = false # reset for next field
@@ -596,6 +606,8 @@ module SmarterCSV
                         # precedence for ..."",... (more content follows), but we keep the
                         # historical leniency for terminal ..."".
                         i = next_i
+                      elsif next_i + 1 == line_size && line[next_i] == quote
+                        may_continue = true # the next quote closes the field
                       # closing quote: only valid if followed by col_sep, row_sep, or end of line
                       elsif next_i >= line_size ||
                             line[next_i...next_i + col_sep_size] == col_sep ||
@@ -651,7 +663,108 @@ module SmarterCSV
         end
       end
 
-      [elements, elements.size]
+      may_continue ? [elements, elements.size, true] : [elements, elements.size]
+    end
+
+    # Used when parsing stops after the last wanted column (headers: { only: }).
+    # rest starts with the next field. Returns true when the line ends inside a quoted field,
+    # by the same quoting rules as parse_csv_line_ruby, or with a doubled quote in it.
+    # Ruby counterpart of rest_may_continue in the C extension.
+    def rest_may_continue?(rest, options)
+      quote = @quote_char
+      return false unless rest.include?(quote)
+
+      rest = rest.b # binary copy: only for comparing bytes
+      quote = quote.b
+      quote_byte = quote.getbyte(0)
+      col_sep = options[:col_sep].b
+      row_sep = options[:row_sep].is_a?(String) ? options[:row_sep].b : nil
+      allow_escaped_quotes = options[:quote_escaping] == :backslash && rest.include?('\\')
+
+      if options[:quote_boundary] != :standard
+        rest = rest.gsub(/\\./mn, '') if allow_escaped_quotes
+        return rest.count(quote).odd?
+      end
+
+      unless allow_escaped_quotes
+        open = ends_in_quoted_field?(rest, quote_byte, col_sep, row_sep, options[:strip_whitespace])
+        return open unless open.nil? # nil: not decided, look at each field
+      end
+
+      size = rest.bytesize
+      i = 0
+      while i < size
+        i += 1 while options[:strip_whitespace] && [32, 9].include?(rest.getbyte(i)) && rest.getbyte(i) != col_sep.getbyte(0)
+
+        if rest.getbyte(i) == quote_byte
+          i += 1
+          loop do
+            i = allow_escaped_quotes ? rest.index(/[\\#{Regexp.escape(quote)}]/n, i) : rest.index(quote, i)
+            return true if i.nil?
+
+            following = i + 1
+            if rest.getbyte(i) != quote_byte || rest.getbyte(following) == quote_byte
+              i += 2 # escaped character, or doubled quote
+            elsif following == size || rest.byteslice(following, col_sep.bytesize) == col_sep || (row_sep && rest.byteslice(following, row_sep.bytesize) == row_sep)
+              i = following
+              break
+            else
+              i = following # quote inside a quoted field: literal
+            end
+          end
+        end
+
+        next_col_sep = rest.index(col_sep, i)
+        return false if next_col_sep.nil?
+
+        i = next_col_sep + col_sep.bytesize
+      end
+      false
+    end
+
+    # Looks at the quotes from the end of the line, because the last ones usually decide.
+    # Returns nil when this can't be decided because column separators overlap, e.g. ::: with col_sep: '::'
+    # Ruby counterpart of ends_in_quoted_field in the C extension, which has the detailed description.
+    def ends_in_quoted_field?(rest, quote_byte, col_sep, row_sep, strip)
+      quote = quote_byte.chr
+      sep_byte = col_sep.getbyte(0)
+      size = rest.bytesize
+      opposite = false
+      last = size
+
+      while last > 0 && (last = rest.rindex(quote, last - 1))
+        first = last
+        first -= 1 while first > 0 && rest.getbyte(first - 1) == quote_byte
+        odd = (last - first).even?
+        following = last + 1
+        closing = following == size || rest.byteslice(following, col_sep.bytesize) == col_sep || (row_sep && rest.byteslice(following, row_sep.bytesize) == row_sep)
+
+        if odd || !closing
+          before = first
+          until (opening = before == 0 || col_sep_before?(rest, before, col_sep))
+            break unless strip && [32, 9].include?(rest.getbyte(before - 1)) && rest.getbyte(before - 1) != sep_byte
+
+            before -= 1
+          end
+          return nil if opening && before > 0 && overlapping_col_sep?(rest, before, col_sep)
+
+          return opposite if closing && !opening
+          return !opposite if !closing && opening
+
+          opposite = !opposite if closing
+        end
+        last = first
+      end
+      opposite
+    end
+
+    def col_sep_before?(bytes, position, col_sep)
+      start = position - col_sep.bytesize
+      start >= 0 && bytes.byteslice(start, col_sep.bytesize) == col_sep
+    end
+
+    def overlapping_col_sep?(bytes, position, col_sep)
+      (1...col_sep.bytesize).any? { |i| col_sep_before?(bytes, position - i, col_sep) }
     end
 
     def cleanup_quotes(field, quote)

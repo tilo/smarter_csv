@@ -17,6 +17,7 @@ require "smarter_csv/hash_transformations"
 
 require "smarter_csv/parser"
 require "smarter_csv/writer"
+require "smarter_csv/line_lookahead"
 require "smarter_csv/reader"
 
 # load the C-extension:

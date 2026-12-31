@@ -37,6 +37,11 @@ module SmarterCSV
       # {only:}/{except:} limits on numeric conversion apply only when the option is a Hash;
       # in the common case (true/false) skip the per-key check entirely.
       numeric_has_limits = convert_to_numeric.is_a?(Hash)
+      if numeric_has_limits
+        only_listed = convert_to_numeric.key?(:only)
+        # Built once per reader. A Hash lookup takes the same time for any number of names.
+        @numeric_names ||= Array(convert_to_numeric[only_listed ? :only : :except]).to_h { |name| [name, true] }
+      end
       rails = has_rails
       keys_to_delete = nil # lazily allocated only if something is actually removed
 
@@ -68,7 +73,7 @@ module SmarterCSV
 
         # Convert to numeric if requested
         if convert_to_numeric && v.is_a?(String) &&
-           (!numeric_has_limits || !limit_execution_for_only_or_except(options, :convert_values_to_numeric, k))
+           (!numeric_has_limits || @numeric_names.key?(k) == only_listed)
           # Fast-reject: the string is already stripped and NUMERIC_REGEX is \A-anchored on a digit or sign,
           # so a value whose first byte isn't a digit, '+', or '-' cannot be numeric — skip the regex entirely.
           first_byte = v.getbyte(0)
@@ -98,6 +103,7 @@ module SmarterCSV
     end
 
     # ORIGINAL each_with_object implementation (replaced with in-place modification above)
+    # NOTE: limit_execution_for_only_or_except was removed in 1.19.1. It applied the only: / except: lists of an option to a key.
     # def hash_transformations(hash, options)
     #   remove_empty_values = options[:remove_empty_values] == true
     #   remove_zero_values = options[:remove_zero_values]
@@ -169,18 +175,6 @@ module SmarterCSV
         end
       end
       cnt
-    end
-
-    # acts as a road-block to limit processing when iterating over all k/v pairs of a CSV-hash:
-    def limit_execution_for_only_or_except(options, option_name, key)
-      if options[option_name].is_a?(Hash)
-        if options[option_name].has_key?(:except)
-          return true if Array(options[option_name][:except]).include?(key)
-        elsif options[option_name].has_key?(:only)
-          return true unless Array(options[option_name][:only]).include?(key)
-        end
-      end
-      false
     end
   end
 end
